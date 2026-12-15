@@ -13,8 +13,9 @@
  *   2. accept-quote.js, which calls ensureLink() before it emails an invoice,
  *   3. a 10-minute sweep over recent and unpaid invoices (the safety net).
  *
- * The webhook needs no key: it never returns the link, it only writes it onto
- * the invoice, so calling it tells an outsider nothing.
+ * The webhook never returns the link, it only writes it onto the invoice, so
+ * calling it tells an outsider nothing. If INVOICE_HOOK_KEY is set, it must
+ * also be passed as ?key= (add it to the Books workflow URL first).
  *
  * Signatures are over "inv.<id>.<exp>" with QUOTE_LINK_SECRET, so a quote
  * token can never open an invoice and vice versa.
@@ -207,9 +208,16 @@ ${inv.terms ? `<div class="notes">${esc(inv.terms)}</div>` : ''}
   const errorHtml = msg => page(BRANDS.fdf, 'Invoice', `<div class="card"><h1>We couldn't open this invoice</h1><p class="muted">${esc(msg)}</p></div>`);
 
   // -- Routes -----------------------------------------------------------------
+  // The page is plain HTML with inline styles and no scripts, so it can be
+  // locked down hard. Only our own sites may frame it.
+  const PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data: https:; " +
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'self' https://fdfloors.com " +
+    "https://www.fdfloors.com https://pocatelloflooring.com https://www.pocatelloflooring.com";
+
   app.get('/i', async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     res.set('X-Robots-Tag', 'noindex');
+    res.set('Content-Security-Policy', PAGE_CSP);
     const bad = verify(req.query);
     if (bad) return res.status(403).send(errorHtml(bad));
     try {
@@ -252,9 +260,21 @@ ${inv.terms ? `<div class="notes">${esc(inv.terms)}</div>` : ''}
 
   // Books workflow webhook. Light rate limit; it only writes, never reveals.
   const hookHits = new Map();
+  const HOOK_KEY = process.env.INVOICE_HOOK_KEY || '';
+  const keyOk = given => {
+    if (!HOOK_KEY) return true;
+    const a = Buffer.from(String(given || '')), b = Buffer.from(HOOK_KEY);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
   async function hook(req, res) {
-    const ip = req.headers['x-forwarded-for'] || req.ip || '';
-    const now = Date.now(), h = hookHits.get(ip) || { n: 0, at: now };
+    if (!keyOk(req.query && req.query.key)) return res.sendStatus(403);
+    // Real client: Cloudflare's header, else the hop Render appended (last
+    // X-Forwarded-For entry). The first entry is whatever the caller sent.
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map(x => x.trim()).filter(Boolean);
+    const ip = String(req.headers['cf-connecting-ip'] || '').trim() || xff[xff.length - 1] || req.ip || '';
+    const now = Date.now();
+    if (hookHits.size > 5000) for (const [k, v] of hookHits) if (now - v.at > 60000) hookHits.delete(k);
+    const h = hookHits.get(ip) || { n: 0, at: now };
     if (now - h.at > 60000) { h.n = 0; h.at = now; }
     h.n++; hookHits.set(ip, h);
     if (h.n > 60) return res.sendStatus(429);

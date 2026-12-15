@@ -25,51 +25,37 @@ const ANET_KEY = process.env.ANET_KEY;
 const ANET_WEBHOOK_KEY = process.env.ANET_WEBHOOK_KEY; // Authorize.Net Signature Key (hex)
 const BASE_URL = process.env.BASE_URL || "https://payments-nleq.onrender.com";
 
-// Gate for the debug + raw-invoice routes. Without this they are wide open.
-const DEBUG_KEY = process.env.DEBUG_KEY;
-
-// Set RATE_LIMITS=off if throttling ever gets in the way. /quote is public and
-// creates CRM records, so leaving it on is the safer default.
+// Set RATE_LIMITS=off if throttling ever gets in the way.
 const RATE_LIMITS_ON = process.env.RATE_LIMITS !== "off";
 
-// Temporary escape hatch. If signature verification starts rejecting real
-// Authorize.Net webhooks, set this to "true" to keep payments recording while
-// you sort out ANET_WEBHOOK_KEY — then REMOVE IT. Unsigned webhooks let anyone
-// mark any invoice paid.
-// Signature enforcement is OPT-IN until the key is proven working. Seven days
-// of production logs showed 100% mismatch, so defaulting this on would have
-// stopped every payment from recording. Run check-anet-key.js, fix the key,
-// confirm "✅ Signature verified" in the logs, THEN set ANET_ENFORCE_SIG=true.
+// Optional extra: once ANET_WEBHOOK_KEY is the correct Signature Key and the
+// logs show "✅ Signature verified", set ANET_ENFORCE_SIG=true to also require
+// a valid signature. Payments are protected without it: every webhook is
+// confirmed directly with Authorize.Net before anything is written to Books
+// (see confirmAnetTransaction).
 const ANET_ENFORCE_SIG = process.env.ANET_ENFORCE_SIG === "true";
 
-// Set to "true" to restore the old full headers + raw body webhook logging.
-// Off by default because raw bodies contain customer payment detail, but it's
-// exactly what let us diagnose the signature mismatch.
-const WEBHOOK_VERBOSE = process.env.WEBHOOK_VERBOSE === "true";
-
-// Every webhook in seven days of logs came from this IP. Cloudflare fronts
-// Render, so cf-connecting-ip is set by Cloudflare and can't be forged by the
-// sender. Used as a fallback check while the signature key is unresolved:
-// accept if the signature verifies OR the source IP is Authorize.Net.
-// OFF by default. Seven days of logs is thin evidence that Authorize.Net only
-// ever sends from one IP — if they rotate, this would silently stop payments
-// recording. Turn it on deliberately, not as a side effect of a feature deploy.
-const ANET_IP_GUARD = process.env.ANET_IP_GUARD === "true";
-
-const ANET_IPS = (process.env.ANET_WEBHOOK_IPS || "198.241.206.38")
-  .split(",")
-  .map((x) => x.trim())
-  .filter(Boolean);
-
+/**
+ * The caller's real IP. Render sits behind Cloudflare, which overwrites
+ * cf-connecting-ip on every request, so a client can't choose it. The first
+ * x-forwarded-for entry CAN be chosen by the client, so it is never used; the
+ * last entry is the one the proxy added.
+ */
 function clientIp(req) {
-  return String(
-    req.headers["cf-connecting-ip"] ||
-      req.headers["true-client-ip"] ||
-      String(req.headers["x-forwarded-for"] || "").split(",")[0] ||
-      req.ip ||
-      ""
-  ).trim();
+  const cf = String(req.headers["cf-connecting-ip"] || "").trim();
+  if (cf) return cf;
+  const xff = String(req.headers["x-forwarded-for"] || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (xff.length) return xff[xff.length - 1];
+  return String(req.socket && req.socket.remoteAddress || "").trim();
 }
+
+const esc = (s) =>
+  String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+  );
 
 // =============================
 // ZOHO TOKEN CACHE
@@ -119,21 +105,20 @@ async function getZohoAccessToken() {
 // SECURITY HELPERS
 // =============================
 
-// Routes behind this return 404 (not 403) so a scanner learns nothing.
-function requireDebugKey(req, res, next) {
-  if (DEBUG_KEY && req.headers["x-debug-key"] === DEBUG_KEY) return next();
-  return res.sendStatus(404);
-}
+// Dead simple in-memory throttle. No dependency, resets on restart. Each
+// limiter gets its own buckets, keyed on the real client IP (see clientIp).
+const ALLOWED_ORIGINS = new Set([
+  "https://fdfloors.com",
+  "https://www.fdfloors.com",
+  "https://pocatelloflooring.com",
+  "https://www.pocatelloflooring.com",
+]);
 
-// Dead simple in-memory throttle. No dependency, resets on restart, good
-// enough to stop someone hammering the public quote endpoint.
-const rateBuckets = new Map();
 function rateLimit(max, windowMs) {
+  const rateBuckets = new Map();
   return (req, res, next) => {
     if (!RATE_LIMITS_ON) return next();
-    const ip = String(req.headers["x-forwarded-for"] || req.ip || "")
-      .split(",")[0]
-      .trim();
+    const ip = clientIp(req);
     const now = Date.now();
 
     if (rateBuckets.size > 5000) {
@@ -149,6 +134,11 @@ function rateLimit(max, windowMs) {
     }
     if (rec.n >= max) {
       console.log("⛔ Rate limited:", ip, req.path);
+      // This can run before the CORS middleware, so let our own sites read the 429.
+      if (ALLOWED_ORIGINS.has(req.headers.origin)) {
+        res.set("Access-Control-Allow-Origin", req.headers.origin);
+        res.set("Vary", "Origin");
+      }
       return res.status(429).json({
         success: false,
         message: "Too many requests. Please try again in a few minutes.",
@@ -217,8 +207,104 @@ async function createZohoPaymentForInvoiceAmount(invoice, amount, opts = {}) {
     throw new Error(data.message || "Zoho did not accept payment");
   }
 
-  console.log("✅ Payment recorded in Zoho:", data);
+  // Only the id: the full response carries the customer's name and details.
+  console.log(
+    "✅ Payment recorded in Zoho:",
+    data.payment && data.payment.payment_id
+  );
   return data;
+}
+
+// =============================
+// AUTHORIZE.NET API
+// =============================
+async function anetRequest(body) {
+  const resp = await fetch("https://api.authorize.net/xml/v1/request.api", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  });
+  // Authorize.Net prefixes its JSON with a byte-order mark.
+  const text = (await resp.text()).replace(/^\uFEFF/, "");
+  return JSON.parse(text);
+}
+
+const txnInFlight = new Set(); // transaction ids being recorded right now
+
+const ANET_GOOD_STATUSES = new Set([
+  "capturedPendingSettlement",
+  "settledSuccessfully",
+]);
+
+/**
+ * The webhook body is never trusted. This asks Authorize.Net directly whether
+ * the transaction exists and was captured, and returns the amount and invoice
+ * number from Authorize.Net's own record.
+ *
+ *   { ok: true, amount, invoiceNumber, status }
+ *   { ok: false, final: true,  reason }  transaction exists but wasn't
+ *                                        captured (declined, voided) —
+ *                                        don't retry
+ *   { ok: false, final: false, reason }  not found, held for review, or
+ *                                        couldn't check — let it retry
+ */
+async function confirmAnetTransaction(transId) {
+  const id = String(transId || "").trim();
+  if (!/^\d{1,20}$/.test(id)) {
+    return { ok: false, final: true, reason: "missing or malformed transaction id" };
+  }
+  if (!ANET_LOGIN || !ANET_KEY) {
+    return { ok: false, final: false, reason: "Authorize.Net credentials missing" };
+  }
+
+  let data;
+  try {
+    data = await anetRequest({
+      getTransactionDetailsRequest: {
+        merchantAuthentication: { name: ANET_LOGIN, transactionKey: ANET_KEY },
+        transId: id,
+      },
+    });
+  } catch (e) {
+    return { ok: false, final: false, reason: "lookup failed: " + e.message };
+  }
+
+  const msgs = (data && data.messages) || {};
+  if (msgs.resultCode !== "Ok") {
+    const m = (msgs.message && msgs.message[0]) || {};
+    // Never final here. E00040 ("record cannot be found") is what a forged id
+    // gets, but a real transaction can also show it for a moment while
+    // Authorize.Net's reporting catches up. A retry costs nothing: forgers
+    // aren't retried, and real ones get through on the next attempt.
+    return {
+      ok: false,
+      final: false,
+      reason: `Authorize.Net ${m.code || "?"} ${m.text || ""}`.trim(),
+    };
+  }
+
+  const t = data.transaction || {};
+  const status = String(t.transactionStatus || "");
+  // Status alone decides. A payment released from a fraud hold keeps its
+  // original responseCode (4) but moves to capturedPendingSettlement.
+  if (!ANET_GOOD_STATUSES.has(status)) {
+    // Held by a fraud filter: not money yet, but it may be released. Let
+    // Authorize.Net retry (and fraud.approved, if subscribed, also lands here).
+    const held = /PendingReview/i.test(status);
+    return {
+      ok: false,
+      final: !held,
+      reason: `not captured (status ${status || "?"}, responseCode ${t.responseCode})`,
+    };
+  }
+
+  return {
+    ok: true,
+    status,
+    amount: Number(t.authAmount || 0),
+    invoiceNumber: String((t.order && t.order.invoiceNumber) || "").trim(),
+  };
 }
 
 /**
@@ -233,15 +319,12 @@ async function createZohoPaymentForInvoiceAmount(invoice, amount, opts = {}) {
  * code failed to resolve them and errored, which looked like a lost payment but
  * was actually the thing preventing a double-post.
  */
-async function resolveZohoInvoiceId(payload) {
-  const raw = String(payload.invoiceNumber || "").trim();
-  const ref = String(payload.merchantReferenceId || "").trim();
+async function resolveZohoInvoiceId(verifiedInvoiceNumber) {
+  // Always the invoice number from Authorize.Net's own record of the
+  // transaction, never one taken from the webhook body.
+  const raw = String(verifiedInvoiceNumber || "").trim();
 
   if (/^\d{6,}$/.test(raw)) return raw;
-  if (/^\d{6,}$/.test(ref)) {
-    console.log("ℹ️ Zoho-originated payment. Id from merchantReferenceId:", ref);
-    return ref;
-  }
   if (raw) {
     try {
       const accessToken = await getZohoAccessToken();
@@ -252,14 +335,18 @@ async function resolveZohoInvoiceId(payload) {
         headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
       });
       const data = await resp.json();
-      const hit = data.invoices && data.invoices[0];
+      if (!resp.ok || data.code !== 0) throw new Error("Books returned " + resp.status + " code " + data.code);
+      const hit = (data.invoices || []).find(
+        (inv) => String(inv.invoice_number || "").trim() === raw
+      );
       if (hit) {
         console.log("ℹ️ Resolved", raw, "->", hit.invoice_id);
         return hit.invoice_id;
       }
       console.log("❌ No Zoho invoice matches number", raw);
     } catch (e) {
-      console.log("❌ Invoice number lookup failed:", e.message);
+      // Can't tell: let the caller ask Authorize.Net to retry.
+      throw new Error("invoice number lookup failed: " + e.message);
     }
   }
   return "";
@@ -281,6 +368,7 @@ async function paymentAlreadyRecorded(invoiceId, anetTxnId) {
       headers: { Authorization: `Zoho-oauthtoken ${accessToken}` },
     });
     const data = await resp.json();
+    if (!resp.ok || data.code !== 0) throw new Error("Books returned " + resp.status + " code " + data.code);
     const list = data.payments || [];
     const hit = list.find(
       (p) => String(p.reference_number || "").trim() === String(anetTxnId).trim()
@@ -292,144 +380,175 @@ async function paymentAlreadyRecorded(invoiceId, anetTxnId) {
     }
     return false;
   } catch (e) {
-    // Can't tell — let the balance check downstream decide rather than risking
-    // a silent miss.
-    console.log("⚠️ Could not check existing payments:", e.message);
-    return false;
+    // Can't tell. Recording anyway could post the payment twice, so the caller
+    // asks Authorize.Net to retry instead.
+    throw new Error("could not check existing payments: " + e.message);
   }
 }
 
 // =====================================================
+// 0) BASELINE HARDENING FOR EVERY REQUEST
+// =====================================================
+app.disable("x-powered-by");
+app.use((req, res, next) => {
+  res.set("X-Content-Type-Options", "nosniff");
+  res.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  // Signed links carry their token in the query string; never send it on.
+  res.set("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+// Every route, per client IP. Busy routes keep their own tighter limits too.
+app.use(rateLimit(300, 60 * 1000));
+
+// =====================================================
 // 1) AUTHORIZE.NET WEBHOOK – RAW FIRST
 // =====================================================
-// we put this BEFORE json() so ANet signature still matches
-app.post("/anet-webhook", express.raw({ type: "*/*" }), async (req, res) => {
-  console.log("=== ANet webhook hit ===");
-  if (WEBHOOK_VERBOSE) {
-    console.log("Headers:", req.headers);
-    console.log("Raw body:", req.body.toString());
-  }
+// Raw body BEFORE json() so the signature can be checked over the exact bytes.
+app.post(
+  "/anet-webhook",
+  rateLimit(120, 60 * 1000),
+  express.raw({ type: "*/*", limit: "64kb" }),
+  async (req, res) => {
+    console.log("=== ANet webhook hit ===");
 
-  const sigHeader = req.headers["x-anet-signature"];
-  let signatureOk = false;
-
-  if (sigHeader && ANET_WEBHOOK_KEY) {
-    const lower = String(sigHeader).toLowerCase();
-    if (lower.startsWith("sha512=")) {
-      const sentSig = lower.split("=", 2)[1];
-      const computed = crypto
-        .createHmac("sha512", Buffer.from(ANET_WEBHOOK_KEY, "hex"))
-        .update(req.body)
-        .digest("hex");
-
-      // Constant-time compare so we don't leak the signature byte by byte.
-      const a = Buffer.from(computed.toLowerCase());
-      const b = Buffer.from(String(sentSig).toLowerCase());
-      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        signatureOk = true;
-        console.log("✅ Signature verified");
-      } else {
-        console.log("❌ Signature mismatch");
+    // --- Signature (logged; required only when ANET_ENFORCE_SIG=true) -------
+    const sigHeader = req.headers["x-anet-signature"];
+    let signatureOk = false;
+    if (sigHeader && ANET_WEBHOOK_KEY) {
+      const lower = String(sigHeader).toLowerCase();
+      if (lower.startsWith("sha512=")) {
+        const sentSig = lower.split("=", 2)[1];
+        const computed = crypto
+          .createHmac("sha512", Buffer.from(ANET_WEBHOOK_KEY, "hex"))
+          .update(req.body)
+          .digest("hex");
+        const a = Buffer.from(computed.toLowerCase());
+        const b = Buffer.from(String(sentSig).toLowerCase());
+        signatureOk = a.length === b.length && crypto.timingSafeEqual(a, b);
       }
-    } else {
-      console.log("❌ Signature header present but not sha512=...");
     }
-  } else {
-    console.log("❌ Missing signature header or ANET_WEBHOOK_KEY");
-  }
-
-  // ---------------------------------------------------------------------
-  // ENFORCEMENT. Without this, anyone who can guess a Zoho invoice id can
-  // POST a fake authcapture event and have Books record a payment that never
-  // happened. Return 200 so Authorize.Net doesn't retry-storm a forgery.
-  // ---------------------------------------------------------------------
-  const srcIp = clientIp(req);
-  const ipOk = ANET_IPS.includes(srcIp);
-
-  if (!signatureOk) {
-    if (ANET_ENFORCE_SIG) {
-      console.log("🚫 REJECTED — signature invalid and enforcement is on. IP:", srcIp);
+    console.log(signatureOk ? "✅ Signature verified" : "❌ Signature not verified");
+    if (!signatureOk && ANET_ENFORCE_SIG) {
+      console.log("🚫 REJECTED — signature invalid and ANET_ENFORCE_SIG is on.");
       return res.status(200).send("bad signature");
     }
-    if (ANET_IP_GUARD && !ipOk) {
-      console.log("🚫 REJECTED — bad signature from non-Authorize.Net IP:", srcIp);
-      return res.status(200).send("rejected");
+
+    let event;
+    try {
+      event = JSON.parse(req.body.toString());
+    } catch (e) {
+      console.log("❌ Could not parse webhook JSON");
+      return res.status(200).send("bad json");
     }
-    console.log(
-      "⚠️  Signature not verified. Source IP:", srcIp,
-      ipOk ? "(matches Authorize.Net)" : "(NOT a known Authorize.Net IP)",
-      "— processing anyway. ANET_IP_GUARD and ANET_ENFORCE_SIG are both off."
-    );
-  }
 
-  let event;
-  try {
-    event = JSON.parse(req.body.toString());
-  } catch (e) {
-    console.log("❌ Could not parse webhook JSON:", e);
-    return res.status(200).send("bad json");
-  }
+    console.log("Event type:", event.eventType);
+    // authcapture.created is the normal one. fraud.approved arrives when a
+    // payment held by a fraud filter is released; both are confirmed below.
+    const PAYMENT_EVENTS = [
+      "net.authorize.payment.authcapture.created",
+      "net.authorize.payment.fraud.approved",
+    ];
+    if (!PAYMENT_EVENTS.includes(event.eventType)) {
+      console.log("Ignoring event:", event.eventType);
+      return res.status(200).send("ignored");
+    }
 
-  console.log("Event type:", event.eventType);
-  if (WEBHOOK_VERBOSE) console.log("Payload:", event.payload);
+    const payload = event.payload || {};
+    const anetTxnId = String(payload.id || "").trim();
 
-  if (event.eventType !== "net.authorize.payment.authcapture.created") {
-    console.log("Ignoring event:", event.eventType);
-    return res.status(200).send("ignored");
-  }
+    // --- Confirm with Authorize.Net. Nothing from the body is trusted. ------
+    const check = await confirmAnetTransaction(anetTxnId);
+    if (!check.ok) {
+      if (check.final) {
+        console.log("🚫 REJECTED — transaction", anetTxnId, "failed Authorize.Net check:", check.reason);
+        return res.status(200).send("rejected");
+      }
+      // Couldn't reach a verdict. A non-200 makes Authorize.Net send it again
+      // later, so a real payment isn't lost while the check is unavailable.
+      console.error("⚠️ UNVERIFIED — could not confirm transaction", anetTxnId,
+        "with Authorize.Net:", check.reason, "— asking Authorize.Net to retry.");
+      return res.status(503).send("retry");
+    }
+    console.log("✅ Confirmed with Authorize.Net:", anetTxnId, check.status);
 
-  const payload = event.payload || {};
-  const amount = payload.authAmount;
-  const anetTxnId = payload.id;
-  const zohoInvoiceId = await resolveZohoInvoiceId(payload);
+    if (payload.authAmount != null && Math.abs(Number(payload.authAmount) - check.amount) > 0.0001) {
+      console.log("⚠️ Webhook amount", payload.authAmount,
+        "differs from Authorize.Net record", check.amount, "— using Authorize.Net's.");
+    }
 
-  if (!zohoInvoiceId) {
-    console.log("❌ Could not resolve a Zoho invoice from this webhook.",
-      "invoiceNumber:", payload.invoiceNumber,
-      "merchantReferenceId:", payload.merchantReferenceId);
-    return res.status(200).send("no invoice id");
-  }
+    // One delivery per transaction at a time. Authorize.Net can send the same
+    // payment twice close together (a retry, or authcapture plus fraud.approved);
+    // without this both could pass the duplicate check and post twice.
+    if (txnInFlight.has(anetTxnId)) {
+      console.log("⏳ Transaction", anetTxnId, "already being recorded — asking for a retry.");
+      return res.status(503).send("retry");
+    }
+    txnInFlight.add(anetTxnId);
 
-  try {
-    const invoice = await getZohoInvoice(zohoInvoiceId);
-    const pretty = invoice.invoice_number;
-    const invoiceBalance = Number(invoice.balance || 0);
-    const paymentAmount = Number(amount || 0);
+    let recorded = false;
+    let zohoInvoiceId = "";
+    try {
+      zohoInvoiceId = await resolveZohoInvoiceId(check.invoiceNumber);
+      if (!zohoInvoiceId) {
+        console.log("❌ Could not resolve a Zoho invoice for transaction", anetTxnId,
+          "invoiceNumber:", check.invoiceNumber);
+        return res.status(200).send("no invoice id");
+      }
 
-    if (await paymentAlreadyRecorded(zohoInvoiceId, anetTxnId)) {
-      // Nothing to do. Most often a Books-originated payment that Books already
-      // posted, or an Authorize.Net webhook retry.
-    } else if (invoiceBalance <= 0) {
-      console.log(
-        "ℹ️ Invoice has no balance left in Zoho, skipping payment. Invoice:",
-        zohoInvoiceId
-      );
-    } else if (paymentAmount > invoiceBalance + 0.0001) {
-      console.log(
-        `ℹ️ Payment (${paymentAmount}) is more than invoice balance (${invoiceBalance}), skipping.`
-      );
-    } else {
-      await createZohoPaymentForInvoiceAmount(invoice, paymentAmount, {
-        reference_number: anetTxnId,
-        description: `Invoice ${pretty} paid via Authorize.Net`,
-      });
-      console.log(
-        "✅ Recorded payment in Zoho for",
-        zohoInvoiceId,
-        "amount",
-        paymentAmount
-      );
+      const invoice = await getZohoInvoice(zohoInvoiceId);
+      const pretty = invoice.invoice_number;
+      const invoiceBalance = Number(invoice.balance || 0);
+      const paymentAmount = check.amount;
 
+      if (await paymentAlreadyRecorded(zohoInvoiceId, anetTxnId)) {
+        // Nothing to do. Most often a Books-originated payment that Books already
+        // posted, or an Authorize.Net webhook retry.
+      } else if (invoiceBalance <= 0) {
+        console.log(
+          "ℹ️ Invoice has no balance left in Zoho, skipping payment. Invoice:",
+          zohoInvoiceId
+        );
+      } else if (paymentAmount > invoiceBalance + 0.0001) {
+        console.log(
+          `ℹ️ Payment (${paymentAmount}) is more than invoice balance (${invoiceBalance}), skipping.`
+        );
+      } else {
+        await createZohoPaymentForInvoiceAmount(invoice, paymentAmount, {
+          reference_number: anetTxnId,
+          description: `Invoice ${pretty} paid via Authorize.Net`,
+        });
+        recorded = true;
+        console.log(
+          "✅ Recorded payment in Zoho for",
+          zohoInvoiceId,
+          "amount",
+          paymentAmount
+        );
+      }
+    } catch (err) {
+      // Not recorded. Authorize.Net retries on a non-200, and the duplicate
+      // check (reference number = transaction id) stops a second post if the
+      // first one actually landed.
+      console.error("❌ Error recording payment in Zoho:", err.message, "— asking Authorize.Net to retry.");
+      return res.status(503).send("retry");
+    } finally {
+      txnInFlight.delete(anetTxnId);
+    }
+
+    if (recorded) {
       // If this invoice came from an accepted quote, send the PAID invoice and
-      // cancel the pending unpaid-invoice email. No-ops on ordinary invoices.
-      await quoteFlow.afterPayment(zohoInvoiceId);
+      // cancel the pending unpaid-invoice email. A failure here doesn't undo
+      // the payment, so it never triggers a retry.
+      try {
+        await quoteFlow.afterPayment(zohoInvoiceId);
+      } catch (err) {
+        console.error("❌ After-payment step failed for", zohoInvoiceId, ":", err.message);
+      }
     }
-  } catch (err) {
-    console.log("❌ Error recording payment in Zoho:", err);
-  }
 
-  return res.status(200).send("ok");
-});
+    return res.status(200).send("ok");
+  }
+);
 
 // =====================================================
 // 2) BASIC CORS + JSON FOR EVERYTHING ELSE
@@ -438,18 +557,13 @@ app.post("/anet-webhook", express.raw({ type: "*/*" }), async (req, res) => {
 // CORS — keep it dead simple so Render doesn't choke
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (
-    origin === "https://fdfloors.com" ||
-    origin === "https://www.fdfloors.com" ||
-    origin === "https://pocatelloflooring.com" ||
-    origin === "https://www.pocatelloflooring.com"
-  ) {
+  if (ALLOWED_ORIGINS.has(origin)) {
     res.header("Access-Control-Allow-Origin", origin);
   }
   res.header("Vary", "Origin");
   res.header(
     "Access-Control-Allow-Methods",
-    "GET,POST,PUT,DELETE,OPTIONS"
+    "GET,POST,OPTIONS"
   );
   res.header(
     "Access-Control-Allow-Headers",
@@ -497,107 +611,12 @@ const quoteFlow = mountAcceptQuote(app, {
 });
 
 // =============================
-// DEBUG ROUTES  (gated)
+// HEALTH
 // =============================
+// The old /debug/* and /invoice/:id routes were removed: they could hand out a
+// live Zoho token and raw customer invoices to anyone holding one shared key.
 app.get("/", (req, res) => {
   res.send("✅ Zoho + Authorize.Net payment service is running.");
-});
-
-app.get("/debug/env", requireDebugKey, (req, res) => {
-  res.json({
-    ZOHO_CLIENT_ID: !!ZOHO_CLIENT_ID,
-    ZOHO_ORG_ID,
-    ANET_LOGIN: !!ANET_LOGIN,
-    ANET_KEY: !!ANET_KEY,
-    ANET_WEBHOOK_KEY: !!ANET_WEBHOOK_KEY,
-    QUOTE_LINK_SECRET: !!process.env.QUOTE_LINK_SECRET,
-    ZOHO_API_KEY: !!process.env.ZOHO_API_KEY,
-    ANET_ENFORCE_SIG,
-    WEBHOOK_VERBOSE,
-    RATE_LIMITS_ON,
-    ANET_IP_GUARD,
-    ANET_IPS,
-    BASE_URL,
-  });
-});
-
-// Diagnoses why the Authorize.Net webhook signature never verifies. Replays a
-// real captured webhook from the 27 Jul logs against every plausible reading of
-// ANET_WEBHOOK_KEY. Delete this route once the key is sorted.
-app.get("/debug/anet-sig", requireDebugKey, (req, res) => {
-  const BODY =
-    '{"notificationId":"e591c2ba-3448-484e-a23c-ca5f10a7ac6f","eventType":"net.authorize.payment.authcapture.created","eventDate":"2026-07-27T20:18:42.2353931Z","webhookId":"dc19dc6c-7e8f-40bb-a645-c0eac6b5d23c","payload":{"responseCode":1,"authCode":"05259D","avsResponse":"Y","authAmount":3317.40,"fraudList":[{"fraudFilter":"Amount Filter","fraudAction":"report"}],"invoiceNumber":"5032827000019119030","entityName":"transaction","id":"81716921721"}}';
-  const EXPECTED =
-    "c4a5a74461d66d3d6921158802b5b93b0d0367b27135b149fa798d4faffb0f22456a630f9110bb8a73e292126f84526779e9019fde30201b1fe26551a34a9bfd";
-
-  const key = ANET_WEBHOOK_KEY || "";
-  if (!key) return res.json({ error: "ANET_WEBHOOK_KEY is not set" });
-
-  const buf = Buffer.from(BODY, "utf8");
-  const variants = {
-    "hex-decoded bytes (current code)": () =>
-      crypto.createHmac("sha512", Buffer.from(key, "hex")),
-    "raw string as-is": () => crypto.createHmac("sha512", key),
-    "raw string trimmed": () => crypto.createHmac("sha512", key.trim()),
-    "raw string uppercased": () =>
-      crypto.createHmac("sha512", key.trim().toUpperCase()),
-    "raw string lowercased": () =>
-      crypto.createHmac("sha512", key.trim().toLowerCase()),
-    "hex-decoded trimmed": () =>
-      crypto.createHmac("sha512", Buffer.from(key.trim(), "hex")),
-    "base64-decoded": () =>
-      crypto.createHmac("sha512", Buffer.from(key.trim(), "base64")),
-  };
-
-  const results = {};
-  let winner = null;
-  for (const [name, make] of Object.entries(variants)) {
-    try {
-      const got = make().update(buf).digest("hex").toLowerCase();
-      const ok = got === EXPECTED;
-      if (ok) winner = name;
-      results[name] = ok ? "*** MATCH ***" : got.slice(0, 16) + "...";
-    } catch (e) {
-      results[name] = "error: " + e.message;
-    }
-  }
-
-  res.json({
-    bodyLength: buf.length,
-    bodyIntact: buf.length === 448,
-    keyLength: key.length,
-    keyLooksHex: /^[0-9a-fA-F]+$/.test(key),
-    keyHasWhitespace: /\s/.test(key),
-    results,
-    answer: winner,
-    verdict: winner
-      ? "Use this variant in the webhook handler, then set ANET_ENFORCE_SIG=true."
-      : "No variant matched — ANET_WEBHOOK_KEY is the wrong credential. The " +
-        "Signature Key is 128 hex chars; the API Transaction Key is ~16. Get a " +
-        "new Signature Key from Account > Settings > Security Settings > API " +
-        "Credentials & Keys.",
-  });
-});
-
-app.get("/debug/zoho-token", requireDebugKey, async (req, res) => {
-  try {
-    const token = await getZohoAccessToken();
-    res.json({ access_token: token });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// =============================
-// VIEW INVOICE RAW  (gated — this is customer PII)
-// =============================
-app.get("/invoice/:id", requireDebugKey, async (req, res) => {
-  try {
-    const invoice = await getZohoInvoice(req.params.id);
-    res.json({ code: 0, invoice });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
 });
 
 // =============================
@@ -666,9 +685,10 @@ async function getAuthorizeNetToken({ amount, invoiceId, prettyNumber }) {
 // /pay ROUTE
 // =============================
 app.get("/pay", rateLimit(30, 60 * 1000), async (req, res) => {
-  const invoiceId = req.query.invoice_id;
-  if (!invoiceId) {
-    return res.status(400).send("Missing invoice_id");
+  const invoiceId = String(req.query.invoice_id || "").trim();
+  // Zoho invoice ids are long digit strings. Anything else never reaches Books.
+  if (!/^\d{6,25}$/.test(invoiceId)) {
+    return res.status(400).send("Missing or invalid invoice_id");
   }
 
   try {
@@ -693,7 +713,7 @@ app.get("/pay", rateLimit(30, 60 * 1000), async (req, res) => {
         <body>
           <h3>Redirecting to secure payment...</h3>
           <form id="anetForm" method="post" action="https://accept.authorize.net/payment/payment">
-            <input type="hidden" name="token" value="${anetToken}" />
+            <input type="hidden" name="token" value="${esc(anetToken)}" />
           </form>
           <script>
             document.getElementById('anetForm').submit();
@@ -702,8 +722,8 @@ app.get("/pay", rateLimit(30, 60 * 1000), async (req, res) => {
       </html>
     `);
   } catch (e) {
-    console.error("Error starting payment:", e);
-    res.status(500).send("Error starting payment: " + e.message);
+    console.error("Error starting payment:", e.message);
+    res.status(500).send("<h2>Sorry, we couldn't start the payment. Please call us and we'll help.</h2>");
   }
 });
 
@@ -738,21 +758,48 @@ app.get("/payment-cancelled", (req, res) => {
 // =============================
 // STARTUP CHECKS
 // =============================
-if (!DEBUG_KEY) {
-  console.warn("⚠️  DEBUG_KEY not set — /debug/* and /invoice/:id return 404");
-}
 if (!process.env.QUOTE_LINK_SECRET) {
   console.warn("⚠️  QUOTE_LINK_SECRET not set — quote links will not validate");
 }
 if (!process.env.ZOHO_API_KEY) {
   console.warn("⚠️  ZOHO_API_KEY not set — no CRM notes or Quote_Response updates");
 }
-if (!ANET_ENFORCE_SIG) {
-  console.warn(
-    "⚠️  ANET_ENFORCE_SIG is OFF. Webhook signatures logged, not enforced." +
-      (ANET_IP_GUARD ? " IP guard ON: " + ANET_IPS.join(", ") : " IP guard OFF.")
-  );
+console.log(
+  "Webhook payments are confirmed with Authorize.Net before recording." +
+    (ANET_ENFORCE_SIG ? " Signature also required." : " Signature logged, not required.")
+);
+
+// Confirms the Transaction Details API is on. Without it every webhook is
+// answered 503 and nothing is recorded, so say so loudly at boot.
+async function checkTransactionDetailsApi() {
+  if (!ANET_LOGIN || !ANET_KEY) {
+    console.error("🚨 ANET_LOGIN / ANET_KEY missing — webhook payments cannot be confirmed.");
+    return;
+  }
+  try {
+    const r = await anetRequest({
+      getUnsettledTransactionListRequest: {
+        merchantAuthentication: { name: ANET_LOGIN, transactionKey: ANET_KEY },
+        paging: { limit: 1, offset: 1 },
+      },
+    });
+    const m = r && r.messages;
+    if (m && m.resultCode === "Ok") {
+      console.log("✅ Authorize.Net Transaction Details API reachable.");
+    } else {
+      const msg = m && m.message && m.message[0];
+      console.error(
+        "🚨 Authorize.Net Transaction Details API check failed:",
+        msg ? `${msg.code} ${msg.text}` : "unknown",
+        "— webhook payments will NOT be recorded until this works. " +
+          "Turn it on in Authorize.Net: Account > Settings > Transaction Details API."
+      );
+    }
+  } catch (e) {
+    console.error("🚨 Could not reach Authorize.Net for the startup check:", e.message);
+  }
 }
+checkTransactionDetailsApi();
 
 // =============================
 // START SERVER
