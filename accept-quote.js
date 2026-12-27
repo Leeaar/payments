@@ -53,7 +53,8 @@
  * In your EXISTING webhook, right after recording the payment:
  *   await quoteFlow.afterPayment(zohoInvoiceId);
  *
- * Cron POST /q/sweep every 5 min with header x-sweep-key:<LINK_SECRET>.
+ * Cron POST /q/sweep every 5 min with header x-sweep-key:<SWEEP_KEY>, or
+ * <LINK_SECRET> while SWEEP_KEY isn't set.
  *
  * --- Materials vs. labor -----------------------------------------------------
  *   Estimate lines do NOT carry item_type / line_item_type / product_type
@@ -558,8 +559,9 @@ export default function mountAcceptQuote(app, opts) {
       mail.reply_to = repEmail;
       mail.reply_to_mail_ids = [repEmail];
     }
+    // Count only: customer addresses stay out of the logs.
     console.log('[accept-quote] emailing ' + inv.invoice_number + ' (' + kind + ') to ' +
-      toIds.join(', ') + (repEmail ? ' reply-to ' + repEmail : ''));
+      toIds.length + ' recipient(s)' + (repEmail ? ' with rep reply-to' : ''));
     await books('post', '/invoices/' + invoiceId + '/email', { data: mail });
     await setCf(invoiceId, 'invoices', { cf_invoice_emailed: paid ? 'paid' : 'unpaid' }).catch(e => console.error('[accept-quote] setCf failed: ' + e.message));
 
@@ -994,7 +996,10 @@ export default function mountAcceptQuote(app, opts) {
 
   // -- Durable sweep ----------------------------------------------------------
   app.post('/q/sweep', async (req, res) => {
-    if (req.headers['x-sweep-key'] !== LINK_SECRET) return res.sendStatus(403);
+    const want = process.env.SWEEP_KEY || LINK_SECRET || '';
+    const got = Buffer.from(String(req.headers['x-sweep-key'] || ''));
+    const exp = Buffer.from(want);
+    if (!want || got.length !== exp.length || !crypto.timingSafeEqual(got, exp)) return res.sendStatus(403);
     const out = { emailed: 0, voided: 0, errors: [] };
     try {
       const list = await books('get', '/invoices', { params: { status: 'unpaid', per_page: 200 } });
